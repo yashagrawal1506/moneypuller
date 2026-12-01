@@ -2,10 +2,16 @@
 name: keep-alive
 
 # GitHub auto-disables scheduled workflows in public repos after 60 days
-# without repository activity. Weekly slots + a guard make this immune to
-# GitHub's cron skips: if a slot is skipped or delayed, the next one still
-# runs, and the guard ensures only ONE empty commit lands roughly per month
-# (only when the newest commit is older than 20 days).
+# without repository activity (only commits/pushes to the default branch
+# count — successful cron runs do not). Weekly slots + a guard make this
+# immune to GitHub's cron skips: if a slot is skipped or delayed, the next
+# one still runs, and the guard ensures only ONE empty commit lands roughly
+# per month (only when the newest commit is older than 20 days).
+#
+# The push must never depend on a secret: if GH_PAT is unset (or its push
+# fails, e.g. expired token) we fall back to the workflow's own GITHUB_TOKEN
+# with `contents: write`. Otherwise the keep-alive silently fails and the
+# 60-day clock runs out — which is what happened before 2026-12-01.
 
 on:
   schedule:
@@ -46,20 +52,33 @@ jobs:
 
       - name: Keep-alive commit
         if: steps.guard.outputs.result == 'run-needed'
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           git config user.name  "MoneyPuller"
           git config user.email "moneypuller@users.noreply.github.com"
           git commit --allow-empty -m "chore: monthly keep-alive (reset 60-day workflow inactivity clock)"
-          # GitHub's push for actions is always the GITHUB_TOKEN, whose
-          # default scope is `contents: write` on the default `GITHUB_TOKEN`
-          # and `issues: write` when `permissions.issues.write` is declared.
-          # The GITHUB_TOKEN is scoped to the repo and cannot be factored out,
-          # so we use `gh` with a fine-grained PAT stored in the repo secret
-          # GH_PAT. That token has `contents: write` on this repository.
-          if [ -n "${{ secrets.GH_PAT }}" ]; then
-            git remote set-url origin https://x-access-token:${{ secrets.GH_PAT }}@github.com/yashagrawal1506/moneypuller.git
-            git push origin HEAD:main
+
+          # Preferred: a fine-grained PAT (repo secret GH_PAT, Contents: Write).
+          # A push by a real user token is unambiguously repository activity.
+          if [ -n "$GH_PAT" ]; then
+            git remote set-url origin "https://x-access-token:$GH_PAT@github.com/$REPO.git"
+            if git push origin "HEAD:$BRANCH"; then
+              echo "keep-alive: pushed with GH_PAT"
+              exit 0
+            fi
+            echo "::warning::GH_PAT push failed - retrying with the workflow GITHUB_TOKEN"
           else
-            echo "GH_PAT secret not set — keep-alive commit skipped. Add it in Settings > Secrets and variables > Actions > New repository secret (name: GH_PAT, value: a fine-grained PAT with Contents: Write)."
-            exit 1
+            echo "::notice::GH_PAT secret not set - using the workflow GITHUB_TOKEN (contents: write)"
           fi
+
+          # Fallback: actions/checkout already put the run's GITHUB_TOKEN in the
+          # remote, and `permissions: contents: write` lets it push. This keeps
+          # the keep-alive working with zero setup, so the repo can never go
+          # 60 days without a commit just because a secret is missing/expired.
+          git remote set-url origin "https://x-access-token:$GH_TOKEN@github.com/$REPO.git"
+          git push origin "HEAD:$BRANCH"
+          echo "keep-alive: pushed with GITHUB_TOKEN"
